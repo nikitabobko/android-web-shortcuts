@@ -2,6 +2,7 @@ package bobko.webshortcuts
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.os.Bundle
@@ -23,6 +24,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -53,9 +59,11 @@ import java.util.UUID
 
 private const val SHORTCUT_ID_PREFIX = "bobko-web-shortcut-"
 
-private data class WebShortcut(val id: String, val name: String, val url: String)
+private data class WebShortcut(val id: String, val name: String, val url: String, val packageName: String?)
 
-private data class EditorState(val id: String?, val name: String, val url: String)
+private data class EditorState(val id: String?, val name: String, val url: String, val packageName: String?)
+
+private data class AppChoice(val packageName: String, val label: String)
 
 class MainActivity : ComponentActivity() {
     private val refreshKey = mutableIntStateOf(0)
@@ -101,7 +109,7 @@ class MainActivity : ComponentActivity() {
         Text("Web Shortcuts", style = MaterialTheme.typography.headlineSmall)
 
         Button(
-            onClick = { editor = EditorState(id = null, name = "", url = "") },
+            onClick = { editor = EditorState(id = null, name = "", url = "", packageName = null) },
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("New shortcut")
@@ -121,7 +129,7 @@ class MainActivity : ComponentActivity() {
             ) {
                 items(shortcuts, key = { it.id }) { shortcut ->
                     Card(
-                        onClick = { editor = EditorState(shortcut.id, shortcut.name, shortcut.url) },
+                        onClick = { editor = EditorState(shortcut.id, shortcut.name, shortcut.url, shortcut.packageName) },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(16.dp)) {
@@ -140,9 +148,9 @@ class MainActivity : ComponentActivity() {
             onDismiss = {
                 editor = null
             },
-            onSave = { name, url, scheme ->
+            onSave = { name, url, scheme, packageName ->
                 scope.launch {
-                    if (upsertShortcut(context, state.id, name.trim(), url.trim(), scheme)) {
+                    if (upsertShortcut(context, state.id, name.trim(), url.trim(), scheme, packageName)) {
                         editor = null
                         shortcuts = loadShortcuts(context)
                     } else {
@@ -157,11 +165,17 @@ class MainActivity : ComponentActivity() {
 @Composable private fun ShortcutEditorDialog(
     state: EditorState,
     onDismiss: () -> Unit,
-    onSave: (name: String, url: String, scheme: Scheme) -> Unit,
+    onSave: (name: String, url: String, scheme: Scheme, packageName: String?) -> Unit,
 ) {
+    val context = LocalContext.current
     var name by remember(state) { mutableStateOf(state.name) }
     var url by remember(state) { mutableStateOf(state.url) }
+    var packageName by remember(state) { mutableStateOf(state.packageName) }
     val scheme = Scheme.deduceFromUri(url.trim())
+    val apps = remember(scheme, url.trim()) {
+        scheme?.let { queryApps(context, it.createIntent(url.trim())) }.orEmpty()
+    }
+    val selectedApp = apps.find { it.packageName == packageName }
     val creating = state.id == null
 
     AlertDialog(
@@ -196,11 +210,16 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                 )
+                AppPicker(
+                    apps = apps,
+                    selected = selectedApp,
+                    onSelect = { packageName = it?.packageName },
+                )
             }
         },
         confirmButton = {
             TextButton(
-                onClick = { scheme?.let { onSave(name, url, it) } },
+                onClick = { scheme?.let { onSave(name, url, it, selectedApp?.packageName) } },
                 enabled = name.isNotBlank() && url.isNotBlank() && scheme != null,
             ) {
                 Text(if (creating) "Create" else "Save")
@@ -210,6 +229,54 @@ class MainActivity : ComponentActivity() {
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun AppPicker(
+    apps: List<AppChoice>,
+    selected: AppChoice?,
+    onSelect: (AppChoice?) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
+        OutlinedTextField(
+            value = selected?.label ?: "System default",
+            onValueChange = {},
+            readOnly = true,
+            singleLine = true,
+            label = { Text("Open with") },
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded) },
+            modifier = Modifier
+                .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
+                .fillMaxWidth(),
+        )
+        ExposedDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            DropdownMenuItem(
+                text = { Text("System default") },
+                onClick = {
+                    onSelect(null)
+                    expanded = false
+                },
+            )
+            apps.forEach { app ->
+                DropdownMenuItem(
+                    text = { Text(app.label) },
+                    onClick = {
+                        onSelect(app)
+                        expanded = false
+                    },
+                )
+            }
+        }
+    }
+}
+
+private fun queryApps(context: Context, intent: Intent): List<AppChoice> {
+    val packageManager = context.packageManager
+    return packageManager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+        .distinctBy { it.activityInfo.packageName }
+        .map { AppChoice(it.activityInfo.packageName, it.loadLabel(packageManager).toString()) }
+        .sortedBy { it.label.lowercase() }
 }
 
 private suspend fun loadShortcuts(context: Context): List<WebShortcut> {
@@ -225,6 +292,7 @@ private suspend fun loadShortcuts(context: Context): List<WebShortcut> {
                     name = info.shortLabel?.toString().orEmpty(),
                     // The publisher app keeps access to the intent, so we can recover the URL.
                     url = info.intent?.data?.toString().orEmpty(),
+                    packageName = info.intent?.`package`,
                 )
             }
     }
@@ -240,6 +308,14 @@ private enum class Scheme {
             else -> null
         }
     }
+
+    fun createIntent(url: String): Intent {
+        val action = when (this) {
+            http -> Intent.ACTION_VIEW
+            mailto -> Intent.ACTION_SENDTO
+        }
+        return Intent(action, url.toUri())
+    }
 }
 
 private fun upsertShortcut(
@@ -248,6 +324,7 @@ private fun upsertShortcut(
     name: String,
     url: String,
     scheme: Scheme,
+    packageName: String?,
 ): Boolean {
     if (name.isBlank() || url.isBlank()) {
         Toast.makeText(context, "Please fill in both fields", Toast.LENGTH_SHORT).show()
@@ -260,12 +337,9 @@ private fun upsertShortcut(
         return false
     }
 
-    val action = when (scheme) {
-        Scheme.http -> Intent.ACTION_VIEW
-        Scheme.mailto -> Intent.ACTION_SENDTO
-    }
-
-    val intent = Intent(action, url.toUri()).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val intent = scheme.createIntent(url)
+        .setPackage(packageName)
+        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     val icon = when (scheme) {
         Scheme.http -> android.graphics.drawable.Icon.createWithResource(context, R.mipmap.ic_shortcut_http)
